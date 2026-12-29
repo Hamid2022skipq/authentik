@@ -24,6 +24,7 @@ from authentik.flows.views.executor import NEXT_ARG_NAME, SESSION_KEY_PLAN
 from authentik.lib.generators import generate_id
 from authentik.lib.utils.time import timedelta_from_string
 from authentik.root.middleware import ClientIPMiddleware
+from authentik.stages.password.stage import PLAN_CONTEXT_METHOD
 from authentik.stages.user_login.middleware import (
     SESSION_KEY_BINDING_NET,
     BoundSessionMiddleware,
@@ -31,6 +32,7 @@ from authentik.stages.user_login.middleware import (
     logout_extra,
 )
 from authentik.stages.user_login.models import GeoIPBinding, NetworkBinding, UserLoginStage
+from authentik.stages.user_login.stage import COOKIE_NAME_KNOWN_DEVICE
 
 
 class TestUserLoginStage(APIFlowTestCase):
@@ -287,6 +289,50 @@ class TestUserLoginStage(APIFlowTestCase):
         sleep(5)
         self.client.session.clear_expired()
         self.assertEqual(list(self.client.session.keys()), [])
+
+    def _login_with_remember_me(self, remember_me: bool):
+        """Log in through the "Stay signed in" prompt, answering it with `remember_me`"""
+        url = reverse("authentik_api:flow-executor", kwargs={"flow_slug": self.flow.slug})
+        plan = FlowPlan(flow_pk=self.flow.pk.hex, bindings=[self.binding], markers=[StageMarker()])
+        plan.context[PLAN_CONTEXT_PENDING_USER] = self.user
+        plan.context[PLAN_CONTEXT_METHOD] = "password"
+        session = self.client.session
+        session[SESSION_KEY_PLAN] = plan
+        session.save()
+
+        self.assertStageResponse(self.client.get(url), component="ak-stage-user-login")
+        response = self.client.post(url, data={"remember_me": remember_me})
+        self.assertStageRedirects(response, reverse("authentik_core:root-redirect"))
+        return response
+
+    def test_remember_device_with_remember_me(self):
+        """Test that the device is remembered regardless of the "Stay signed in" choice"""
+        self.stage.remember_me_offset = "days=7"
+        self.stage.remember_device = "days=30"
+        self.stage.save()
+
+        for remember_me in (True, False):
+            with self.subTest(remember_me=remember_me):
+                self.client.cookies.clear()
+                AuthenticatedSession.objects.filter(user=self.user).delete()
+                Event.objects.filter(action=EventAction.LOGIN).delete()
+
+                response = self._login_with_remember_me(remember_me)
+                self.assertIn(COOKIE_NAME_KNOWN_DEVICE, response.cookies)
+                event = Event.objects.get(action=EventAction.LOGIN)
+                self.assertFalse(event.context["auth_method_args"]["known_device"])
+
+                # Only keep the device cookie, as an existing session from the same IP
+                # also makes the device known
+                device_cookie = response.cookies[COOKIE_NAME_KNOWN_DEVICE].value
+                AuthenticatedSession.objects.filter(user=self.user).delete()
+                event.delete()
+                self.client.cookies.clear()
+                self.client.cookies[COOKIE_NAME_KNOWN_DEVICE] = device_cookie
+
+                self._login_with_remember_me(remember_me)
+                event = Event.objects.get(action=EventAction.LOGIN)
+                self.assertTrue(event.context["auth_method_args"]["known_device"])
 
     @patch(
         "authentik.flows.views.executor.to_stage_response",
